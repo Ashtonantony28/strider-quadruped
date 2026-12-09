@@ -132,3 +132,16 @@ rl_sim:
     base: 0.05             # m, hfield base thickness
     bump_length: 0.4       # m, correlation length of the bumps
     start_pad: 0.6         # m, flat half-width at the spawn point
+  stairs:                  # square stair pyramid around the spawn point (teacher-student stage, ADR 0005)
+    size: 16.0             # m, square side
+    samples: 321           # per side (0.05 m resolution, so a 0.30 m tread spans 6 samples)
+    base: 0.05             # m, hfield base thickness
+    start_pad: 0.6         # m, flat half-width at the spawn point
+    tread: 0.30            # m, step depth
+    rise: [0.04, 0.11]     # m, first-ring rise -> rise from ramp_rings outward (in-distance curriculum)
+    ramp_rings: 10
+    jitter: 0.2            # +- fraction of each ring's rise, seeded per terrain
+  height_scan:             # privileged terrain heights for the teacher, yaw-aligned body frame
+    x: [-0.3, 0.6, 10]     # m, linspace(start, stop, n) ahead/behind the base
+    y: [-0.3, 0.3, 7]      # m, left/right
+    clip: 1.0              # m, |base height above sample - nominal| clip

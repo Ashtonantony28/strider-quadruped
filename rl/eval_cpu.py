@@ -25,6 +25,7 @@ import numpy as np
 from model.build import load_model
 from model.spec import JOINT_ORDER, LEG_ORDER, load_spec
 from rl.model import load_rl_model
+from rl.terrain import TerrainGrid, scan_points
 
 COURSES: dict[str, list[dict[str, Any]]] = {
     "standard": [
@@ -44,7 +45,14 @@ COURSES: dict[str, list[dict[str, Any]]] = {
         {"name": "turn_fwd", "cmd": [0.5, 0.0, 0.6], "t": 6.0},
         {"name": "lat_0.3", "cmd": [0.0, 0.3, 0.0], "t": 4.0},
     ],
+    # stairs: climb out of the pyramid's centre, turn round, walk back down (training model + stairs)
+    "stairs": [
+        {"name": "up_0.5", "cmd": [0.5, 0.0, 0.0], "t": 12.0},
+        {"name": "turn", "cmd": [0.0, 0.0, 0.8], "t": 4.0},
+        {"name": "down_0.5", "cmd": [0.5, 0.0, 0.0], "t": 10.0},
+    ],
 }
+STAIRS_SEEDS = range(100, 120)
 ROUGH_SEEDS = range(100, 120)   # terrain seeds disjoint from training (train seed s, eval s + 1000)
 SETTLE_S = 1.0
 PUSH = {"force": 50.0, "duration": 0.1, "period": 2.0}
@@ -67,6 +75,11 @@ class CpuPolicyRunner:
         self.decim = spec["sim"]["control_decimation"]
         self.last_act = np.zeros(12)
         self.base = model.body("base").id
+        self.terrain = TerrainGrid.from_model(model)
+        self.perceptive = bool(cfg.get("perceptive", False))
+        self.scan_pts = scan_points(spec)
+        self.scan_clip = float(spec["rl_sim"]["height_scan"]["clip"])
+        self.nominal = float(model.key_qpos[0][2])
         mujoco.mj_resetDataKeyframe(model, self.d, model.key("home").id)
         self.q_target = self.q_stance.copy()
         mujoco.mj_forward(model, self.d)
@@ -76,8 +89,25 @@ class CpuPolicyRunner:
         R = self.d.xmat[self.base].reshape(3, 3)
         ang_body = self.d.qvel[3:6]                 # free-joint angular velocity is in the body frame
         grav = R.T @ np.array([0.0, 0.0, -1.0])
-        return np.concatenate([ang_body * s["ang_vel"], grav, cmd * np.array(s["cmd"]),
-                               self.d.qpos[7:] - self.q_stance, self.d.qvel[6:] * s["joint_vel"], self.last_act])
+        o = np.concatenate([ang_body * s["ang_vel"], grav, cmd * np.array(s["cmd"]),
+                            self.d.qpos[7:] - self.q_stance, self.d.qvel[6:] * s["joint_vel"], self.last_act])
+        if self.perceptive:
+            o = np.concatenate([o, self.height_scan()])
+        return o
+
+    def height_scan(self) -> np.ndarray:
+        """Same samples as rl.env.StriderJoystick._height_scan (yaw-aligned body frame)."""
+        p = self.d.xpos[self.base]
+        R = self.d.xmat[self.base].reshape(3, 3)
+        yaw = np.arctan2(R[1, 0], R[0, 0])
+        c, s = np.cos(yaw), np.sin(yaw)
+        wx = p[0] + c * self.scan_pts[:, 0] - s * self.scan_pts[:, 1]
+        wy = p[1] + s * self.scan_pts[:, 0] + c * self.scan_pts[:, 1]
+        h = p[2] - self.terrain.height_np(wx, wy) - self.nominal
+        return np.clip(h, -self.scan_clip, self.scan_clip)
+
+    def terrain_z(self) -> float:
+        return float(self.terrain.height_np(self.d.qpos[0], self.d.qpos[1]))
 
     def apply(self, action: np.ndarray) -> None:
         self.q_target = np.clip(self.q_stance + self.cfg["action_scale"] * action, self.q_lo, self.q_hi)
@@ -98,7 +128,7 @@ class CpuPolicyRunner:
 
     def fallen(self) -> bool:
         R = self.d.xmat[self.base].reshape(3, 3)
-        return bool(R[2, 2] < 0.0 or self.d.qpos[2] < self.cfg["terminate"]["min_height"])
+        return bool(R[2, 2] < 0.0 or self.d.qpos[2] - self.terrain_z() < self.cfg["terminate"]["min_height"])
 
 
 def run_course(policy, model: mujoco.MjModel, cfg: dict, spec: dict, course: str, pd_in_model: bool,
@@ -107,6 +137,9 @@ def run_course(policy, model: mujoco.MjModel, cfg: dict, spec: dict, course: str
     import jax.numpy as jnp
 
     r = CpuPolicyRunner(model, cfg, spec, pd_in_model)
+    if hasattr(policy, "reset"):
+        policy.reset()
+    max_z = 0.0
     dt_ctrl = model.opt.timestep * r.decim
     key = jax.random.PRNGKey(0)
     seg_out, fell_at = [], None
@@ -129,6 +162,7 @@ def run_course(policy, model: mujoco.MjModel, cfg: dict, spec: dict, course: str
                 push_count += 1
             if record is not None:
                 record.append((r.d.qpos.copy(), seg["name"], cmd.copy(), r.body_vel()))
+            max_z = max(max_z, r.terrain_z())
             if t >= SETTLE_S:
                 errs.append(r.body_vel() - cmd)
             if r.fallen():
@@ -142,7 +176,8 @@ def run_course(policy, model: mujoco.MjModel, cfg: dict, spec: dict, course: str
         t_total += seg["t"]
         if fell_at:
             break
-    return {"segments": seg_out, "fell": fell_at, "completed": fell_at is None}
+    return {"segments": seg_out, "fell": fell_at, "completed": fell_at is None,
+            "max_terrain_z": round(max_z, 4), "final_terrain_z": round(r.terrain_z(), 4)}
 
 
 def main(argv: list[str] | None = None) -> dict[str, Any]:
@@ -160,6 +195,22 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     policy, ck = load_policy(a.run)
 
     out: dict[str, Any] = {"checkpoint": str(ck), "course": a.course}
+    if a.course == "stairs":
+        runs = [run_course(policy, load_rl_model(spec, terrain="stairs", seed=s), cfg, spec, "stairs", True)
+                for s in STAIRS_SEEDS]
+        falls = sum(not r["completed"] for r in runs)
+        climbed = [r["max_terrain_z"] for r in runs]
+        out["stairs"] = {"seeds": list(STAIRS_SEEDS), "falls": falls, "episodes": len(runs),
+                         "mean_max_height_m": float(np.mean(climbed)),
+                         "mean_descent_m_completed": float(np.mean(
+                             [r["max_terrain_z"] - r["final_terrain_z"] for r in runs if r["completed"]] or [0.0])),
+                         "per_seed": [{"seed": s, "fell": r["fell"], "max_z": r["max_terrain_z"],
+                                       "final_z": r["final_terrain_z"]} for s, r in zip(STAIRS_SEEDS, runs)]}
+        print(f"== stairs: {falls}/{len(runs)} falls, mean max height {out['stairs']['mean_max_height_m']:.3f} m, "
+              f"mean descent (completed) {out['stairs']['mean_descent_m_completed']:.3f} m")
+        if a.out:
+            a.out.write_text(json.dumps(out, indent=2))
+        return out
     if a.course == "rough":
         runs = [run_course(policy, load_rl_model(spec, terrain="rough", seed=s), cfg, spec, "rough", True)
                 for s in ROUGH_SEEDS]

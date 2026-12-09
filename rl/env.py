@@ -3,6 +3,10 @@
 Observation (45, ADR 0001 joint order), all in the body frame:
     gyro * obs_scale.ang_vel (3) | projected gravity (3) | command * obs_scale.cmd (3)
     | q - q_stance (12) | qd * obs_scale.joint_vel (12) | last action (12)
+With cfg ``perceptive: true`` (the teacher, ADR 0005) a height scan is appended: for each
+rl_sim.height_scan point (yaw-aligned body frame) clip(base_z - terrain_z - nominal_height, +-clip),
+privileged information a blind robot does not have. Heights above terrain (base-height reward,
+termination) use rl.terrain, so they are correct on rough and stair terrain, not just on flat ground.
 Action (12): joint position offsets; q_target = q_stance + action_scale * a, then the PD servo
 (spec control.joint_pd) runs at the physics rate. The policy runs every `control_decimation` steps.
 
@@ -21,8 +25,13 @@ from brax.io import mjcf
 
 from model.spec import JOINT_ORDER, LEG_ORDER, load_spec
 from rl.model import load_rl_model
+from rl.terrain import TerrainGrid, scan_points, scan_size
 
-OBS_SIZE = 45
+OBS_SIZE = 45   # blind (proprioceptive) observation
+
+
+def obs_size(cfg: dict[str, Any], spec: dict[str, Any] | None = None) -> int:
+    return OBS_SIZE + (scan_size(spec or load_spec()) if cfg.get("perceptive") else 0)
 
 
 class StriderJoystick(PipelineEnv):
@@ -48,6 +57,10 @@ class StriderJoystick(PipelineEnv):
         self._base_body = mj.body("base").id
         self._floor_geoms = tuple(i for i in range(mj.ngeom) if mj.geom(i).name in ("floor", "terrain"))
         self._nominal_height = float(mj.key_qpos[0][2])
+        self._terrain = TerrainGrid.from_model(mj)
+        self._scan_pts = jnp.asarray(scan_points(spec), dtype=jnp.float32)
+        self._scan_clip = float(spec["rl_sim"]["height_scan"]["clip"])
+        self._perceptive = bool(cfg.get("perceptive", False))
 
     # ---------------------------------------------------------------- helpers
     def _sample_command(self, rng: jax.Array) -> jax.Array:
@@ -65,6 +78,19 @@ class StriderJoystick(PipelineEnv):
         rot = ps.x.rot[self._foot_bodies - 1]
         return xpos + jax.vmap(math.rotate, in_axes=(None, 0))(self._foot_offset, rot)
 
+    def _height_above(self, ps: base.State) -> jax.Array:
+        p = ps.x.pos[0]
+        return p[2] - self._terrain.height_jnp(p[0], p[1])
+
+    def _height_scan(self, ps: base.State) -> jax.Array:
+        p, q = ps.x.pos[0], ps.x.rot[0]
+        yaw = jnp.arctan2(2 * (q[0] * q[3] + q[1] * q[2]), 1 - 2 * (q[2] ** 2 + q[3] ** 2))
+        c, s = jnp.cos(yaw), jnp.sin(yaw)
+        wx = p[0] + c * self._scan_pts[:, 0] - s * self._scan_pts[:, 1]
+        wy = p[1] + s * self._scan_pts[:, 0] + c * self._scan_pts[:, 1]
+        h = p[2] - self._terrain.height_jnp(wx, wy) - self._nominal_height
+        return jnp.clip(h, -self._scan_clip, self._scan_clip)
+
     def _obs(self, ps: base.State, info: dict, rng: jax.Array) -> jax.Array:
         s = self.cfg["obs_scale"]
         inv_rot = math.quat_inv(ps.x.rot[0])
@@ -80,6 +106,11 @@ class StriderJoystick(PipelineEnv):
             jnp.full(12, noise["joint_pos"]), jnp.full(12, noise["joint_vel"] * s["joint_vel"]), jnp.zeros(12),
         ])
         obs = obs + scale * jax.random.uniform(rng, obs.shape, minval=-1.0, maxval=1.0)
+        if self._perceptive:
+            k = jax.random.fold_in(rng, 1)
+            scan = self._height_scan(ps)
+            scan = scan + noise.get("scan", 0.0) * jax.random.uniform(k, scan.shape, minval=-1.0, maxval=1.0)
+            obs = jnp.concatenate([obs, scan])
         return jnp.clip(obs, -100.0, 100.0)
 
     # ---------------------------------------------------------------- env API
@@ -130,7 +161,7 @@ class StriderJoystick(PipelineEnv):
         info["rng"] = rng
 
         up = math.rotate(jnp.array([0.0, 0.0, 1.0]), ps.x.rot[0])
-        done = (up[2] < cfg["terminate"]["min_up_z"]) | (ps.x.pos[0, 2] < cfg["terminate"]["min_height"])
+        done = (up[2] < cfg["terminate"]["min_up_z"]) | (self._height_above(ps) < cfg["terminate"]["min_height"])
         done = done | jnp.any(~jnp.isfinite(ps.q))
         w = cfg["reward"]
         terms = {k: v * w[k] for k, v in rew.items()}
@@ -170,7 +201,7 @@ class StriderJoystick(PipelineEnv):
             "lin_vel_z": jnp.square(lin[2]),
             "ang_vel_xy": jnp.sum(jnp.square(ang[:2])),
             "orientation": jnp.sum(jnp.square(up[:2])),
-            "base_height": jnp.square(jnp.minimum(ps.x.pos[0, 2] - self.cfg["min_base_height"], 0.0)),
+            "base_height": jnp.square(jnp.minimum(self._height_above(ps) - self.cfg["min_base_height"], 0.0)),
             "torques": jnp.sum(jnp.square(tau)),
             "action_rate": jnp.sum(jnp.square(action - info["last_act"])),
             "joint_acc": jnp.sum(jnp.square((ps.qd[6:] - info["last_vel"]) / self.dt)),

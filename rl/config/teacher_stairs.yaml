@@ -1,0 +1,10 @@
+# Teacher-student stage (ADR 0005): a perceptive policy that sees a terrain height scan, trained
+# from scratch on the stair pyramid; rl.distill then distils it into a blind student.
+base: blind_flat.yaml
+terrain: stairs
+perceptive: true
+noise: {gyro: 0.2, gravity: 0.05, joint_pos: 0.01, joint_vel: 1.5, scan: 0.02}
+command:
+  vx: [-0.6, 1.0]
+ppo:
+  num_timesteps: 150_000_000

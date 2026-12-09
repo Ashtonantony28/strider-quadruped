@@ -78,6 +78,8 @@ def rl_mjcf(spec: dict[str, Any] | None = None, terrain: str = "flat") -> ET.Ele
                                friction=_fmt(*spec["ground"]["friction"]), **WORLD_CONTACT))
     if terrain == "rough":
         _add_rough_terrain(root, world, spec)
+    elif terrain == "stairs":
+        _add_stairs_terrain(root, world, spec)
     elif terrain != "flat":
         raise ValueError(f"unknown terrain {terrain!r}")
     return root
@@ -95,6 +97,30 @@ def _add_rough_terrain(root: ET.Element, world: ET.Element, spec: dict[str, Any]
     ET.SubElement(asset, "hfield", name="rough", nrow=str(n), ncol=str(n),
                   size=_fmt(half, half, rough["max_height"], rough["base"]))
     world.insert(1, ET.Element("geom", name="terrain", type="hfield", hfield="rough",
+                               pos="0 0 0",
+                               friction=_fmt(*spec["ground"]["friction"]), **WORLD_CONTACT))
+
+
+def stairs_size_z(spec: dict[str, Any]) -> float:
+    """Upper bound on the stair pyramid's height (every ring at max rise and max jitter): the hfield's
+    size_z, fixed at compile time so the geom's bounding radius covers every seed."""
+    st = spec["rl_sim"]["stairs"]
+    n_rings = int((st["size"] / 2 - st["start_pad"]) / st["tread"]) + 2
+    return float(n_rings * st["rise"][1] * (1 + st["jitter"]))
+
+
+def _add_stairs_terrain(root: ET.Element, world: ET.Element, spec: dict[str, Any]) -> None:
+    """Square stair pyramid (rl_sim.stairs, rl.terrain.stairs_heights), placed over the flat floor."""
+    st = spec["rl_sim"]["stairs"]
+    asset = root.find("asset")
+    if asset is None:
+        asset = ET.Element("asset")
+        root.insert(3, asset)
+    n = st["samples"]
+    half = st["size"] / 2
+    ET.SubElement(asset, "hfield", name="stairs", nrow=str(n), ncol=str(n),
+                  size=_fmt(half, half, stairs_size_z(spec), st["base"]))
+    world.insert(1, ET.Element("geom", name="terrain", type="hfield", hfield="stairs",
                                pos="0 0 0",
                                friction=_fmt(*spec["ground"]["friction"]), **WORLD_CONTACT))
 
@@ -124,4 +150,9 @@ def load_rl_model(spec: dict[str, Any] | None = None, terrain: str = "flat", see
     m = mujoco.MjModel.from_xml_string(to_xml(rl_mjcf(spec, terrain)))
     if terrain == "rough":
         m.hfield_data[:] = rough_heights(spec, seed)
+    elif terrain == "stairs":
+        from rl.terrain import stairs_heights
+
+        z01, size_z = stairs_heights(spec, seed)
+        m.hfield_data[:] = (z01 * size_z / stairs_size_z(spec)).ravel()
     return m

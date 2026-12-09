@@ -32,6 +32,19 @@ MUJOCO_GL=egl python -m rl.video --run runs/blind_flat --out docs/media/
 Colab: [`notebooks/strider_m5_colab.ipynb`](notebooks/strider_m5_colab.ipynb) runs tests, the GPU
 benchmark, both training stages and the evaluations, then disconnects the runtime.
 
+### Stairs: perceptive teacher, blind student (ADR 0005)
+
+A seeded square stair pyramid (0.30 m treads, rises ramping from 4 cm to 11 cm) is the terrain. A teacher
+policy also sees a 10 x 7 terrain height scan, privileged information the robot does not have. It is
+then distilled by DAgger into a blind student that sees only its last 15 proprioceptive observations.
+The blind rough-terrain policy is the baseline.
+
+```bash
+python -m rl.train --cfg teacher_stairs --out runs/teacher_stairs                          # GPU
+python -m rl.distill --teacher runs/teacher_stairs --out runs/student_stairs               # GPU, DAgger
+python -m rl.eval_cpu --run runs/student_stairs --course stairs                            # 20 unseen stair seeds
+```
+
 ## Demo
 
 ![Strider in MuJoCo: drop test and PD-held poses](docs/media/strider-demo.gif)
