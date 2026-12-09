@@ -62,6 +62,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--init-from", type=Path, help="run dir whose final checkpoint initialises the policy")
     ap.add_argument("--smoke", action="store_true")
+    ap.add_argument("--num-timesteps", type=int, help="override ppo.num_timesteps (e.g. to fit a GPU time budget)")
     a = ap.parse_args(argv)
 
     import jax
@@ -75,6 +76,8 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     cfg = load_cfg(a.cfg)
     if a.smoke:
         cfg = smoke_overrides(cfg)
+    if a.num_timesteps:
+        cfg = _merge(cfg, {"ppo": {"num_timesteps": a.num_timesteps}})
     p = cfg["ppo"]
     a.out.mkdir(parents=True, exist_ok=True)
     ckpt_dir = (a.out / "ckpt").resolve()
