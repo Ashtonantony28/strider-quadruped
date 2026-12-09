@@ -1,0 +1,6 @@
+# RL stack (plan M5, ADR 0004). CPU install; on a CUDA GPU use jax[cuda12] (see notebooks/).
+-r requirements.txt
+jax==0.12.1
+jaxlib==0.12.1
+mujoco-mjx==4.0.1
+brax==0.14.2

@@ -109,3 +109,39 @@ stance:
 budget:
   total_mass: 12.4         # kg, plan target; CAD total must stay within 3% (plan M1 exit criterion)
   tolerance: 0.03
+
+control:
+  # Joint-space PD servo used by the learned policy (and available to any position-mode controller).
+  # tau = clip(kp*(q_target - q) - kd*qd, -torque_limit, torque_limit), evaluated at the physics rate.
+  # kp chosen so the hip/knee bandwidth is ~6-8 Hz against the leg's reflected inertia; kd for ~0.5-0.7 damping.
+  joint_pd:
+    kp: {abd: 40.0, hip: 40.0, knee: 60.0}
+    kd: {abd: 1.0, hip: 1.0, knee: 1.5}
+
+rl_sim:
+  # MJX training-model settings (ADR 0004). Everything else (timestep, masses, joints) is the robot model above.
+  integrator: implicitfast
+  iterations: 4            # constraint solver iterations (CPU model default 100)
+  ls_iterations: 8
+  cone: pyramidal          # MJX's fast path; eval_cpu re-runs policies on the elliptic CPU model
+  impratio: 1
+  rough:                   # height-field terrain for the rough stage
+    size: 20.0             # m, square side
+    samples: 201           # per side (0.1 m resolution)
+    max_height: 0.08       # m, peak bump height
+    base: 0.05             # m, hfield base thickness
+    bump_length: 0.4       # m, correlation length of the bumps
+    start_pad: 0.6         # m, flat half-width at the spawn point
+  stairs:                  # square stair pyramid around the spawn point (teacher-student stage, ADR 0005)
+    size: 16.0             # m, square side
+    samples: 321           # per side (0.05 m resolution, so a 0.30 m tread spans 6 samples)
+    base: 0.05             # m, hfield base thickness
+    start_pad: 0.6         # m, flat half-width at the spawn point
+    tread: 0.30            # m, step depth
+    rise: [0.04, 0.11]     # m, first-ring rise -> rise from ramp_rings outward (in-distance curriculum)
+    ramp_rings: 10
+    jitter: 0.2            # +- fraction of each ring's rise, seeded per terrain
+  height_scan:             # privileged terrain heights for the teacher, yaw-aligned body frame
+    x: [-0.3, 0.6, 10]     # m, linspace(start, stop, n) ahead/behind the base
+    y: [-0.3, 0.3, 7]      # m, left/right
+    clip: 1.0              # m, |base height above sample - nominal| clip
