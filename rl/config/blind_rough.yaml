@@ -1,0 +1,6 @@
+# M5 stage 2: fine-tune the flat policy on seeded rough terrain (height field, rl_sim.rough).
+base: blind_flat.yaml
+terrain: rough
+ppo:
+  num_timesteps: 100_000_000
+  learning_rate: 1.0e-4
